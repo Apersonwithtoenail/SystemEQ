@@ -56,6 +56,8 @@ byp={"on":False}
 timer=None
 
 def flush():
+    global timer
+    timer = None
     if not byp["on"]:
         apply_batch([s.get_value() for s in sliders])
     return False
