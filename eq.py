@@ -54,8 +54,8 @@ def apply_batch(gains):
         n = node_id(force=(attempt == 1))
         if n is None:
             return False
-        pairs = "".join(f' "{b}": {{"Gain": {round(g, 2)} }}' for (b, _), g in zip(BANDS, gains))
-        res = subprocess.run(["pw-cli", "s", str(n), "Props", "{" + pairs + " }"], capture_output=True)
+        pairs = " ".join(f'"{b}:Gain" {float(round(g, 2))}' for (b, _), g in zip(BANDS, gains))
+        res = subprocess.run(["pw-cli", "s", str(n), "Props", f"{{ params = [ {pairs} ] }}"], capture_output=True)
         if res.returncode == 0:
             return True
         cache["id"] = None
