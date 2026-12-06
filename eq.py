@@ -49,7 +49,7 @@ def node_id(force=False):
     return cache["id"]
 
 def apply_batch(gains):
-    """One pw-cli call for all 10 bands, with one auto-reconnect retry."""
+    """One pw-cli call for all 10 bands using PipeWire filter-chain params syntax."""
     for attempt in range(2):
         n = node_id(force=(attempt == 1))
         if n is None:
@@ -60,6 +60,28 @@ def apply_batch(gains):
             return True
         cache["id"] = None
     return False
+
+def is_routed_to_eq():
+    try:
+        out = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=2).stdout.strip()
+        return "sys_eq" in out
+    except Exception:
+        return True
+
+def route_audio_to_eq():
+    """Set sys_eq_input as default sink and move active non-EQ streams onto it."""
+    try:
+        subprocess.run(["pactl", "set-default-sink", "sys_eq_input"], capture_output=True, timeout=2)
+        out = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=2).stdout
+        for block in out.split("Sink Input #")[1:]:
+            if "sys_eq" in block or "System EQ" in block:
+                continue
+            sid = block.split("\n", 1)[0].strip()
+            if sid.isdigit():
+                subprocess.run(["pactl", "move-sink-input", sid, "sys_eq_input"], capture_output=True, timeout=2)
+        return is_routed_to_eq()
+    except Exception:
+        return False
 
 def detect_output_device():
     """Detect active physical PipeWire sink (ignoring sys_eq_input & auto_null)."""
@@ -113,6 +135,15 @@ def save_config(g):
             'node.name = "sys_eq_input", audio.position = [ FL FR ] }\n    }\n  }\n]\n'
         )
 
+def export_apo_txt(gains):
+    peak = max(gains)
+    preamp = round(-peak, 1) if peak > 0.0 else 0.0
+    lines = [f"Preamp: {preamp:+.1f} dB"]
+    for i, g in enumerate(gains):
+        kind = "LSC" if LBL[i] == "bq_lowshelf" else ("HSC" if LBL[i] == "bq_highshelf" else "PK")
+        lines.append(f"Filter {i+1}: ON {kind} Fc {FREQS[i]} Hz Gain {g:+.1f} dB Q {Q[i]:.2f}")
+    return "\n".join(lines) + "\n"
+
 def biquad_coeffs(kind, f0, q, gain_db, fs=48000.0):
     if abs(gain_db) < 1e-4:
         return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -157,7 +188,6 @@ def compute_curve(gains, freqs_eval, fs=48000.0):
 
 def parse_apo_txt(text):
     """Parse Equalizer APO / AutoEQ .txt (Parametric Filter or GraphicEQ) into 10-band gains."""
-    # 1) GraphicEQ: freq gain; freq gain; ...
     m = re.search(r'GraphicEQ:\s*(.+)', text, re.IGNORECASE)
     if m:
         pts = []
@@ -186,7 +216,6 @@ def parse_apo_txt(text):
                 out.append(max(-12.0, min(12.0, round(val, 1))))
             return out
 
-    # 2) Parametric Filters: Filter N: ON PK/LSC/HSC Fc X Hz Gain Y dB Q Z
     preamp = 0.0
     pm = re.search(r'Preamp:\s*(-?[\d.]+)\s*dB', text, re.IGNORECASE)
     if pm:
@@ -232,7 +261,7 @@ def load_custom_presets():
 class SystemEQ(Gtk.Window):
     def __init__(self):
         super().__init__(title="System EQ")
-        self.set_default_size(720, 540)
+        self.set_default_size(740, 540)
         self.set_border_width(12)
         self.connect("destroy", self.on_quit)
         self.connect("key-press-event", self.on_key)
@@ -241,6 +270,7 @@ class SystemEQ(Gtk.Window):
         self.slot = "A"
         self.slots = {"A": [0.0]*10, "B": [0.0]*10}
         self.scale = 1.0
+        self.mini_mode = False
         self.auto_profile = False
         self.device_profiles = {}
         self.current_dev = detect_output_device()
@@ -262,8 +292,9 @@ class SystemEQ(Gtk.Window):
         self.build_ui()
         self.load_state()
         self.update_status(apply_batch([0.0]*10 if self.byp else self.effective_gains()))
-        GLib.timeout_add_seconds(2, self.poll_device)
         self.show_all()
+        self.update_route_btn()
+        GLib.timeout_add_seconds(2, self.poll_device)
 
     def apply_css(self):
         css = b"""
@@ -275,6 +306,7 @@ class SystemEQ(Gtk.Window):
         .dev-badge { font-size: 12px; opacity: 0.85; padding: 2px 6px; border-radius: 4px; }
         .peak-warn { color: #f39c12; font-weight: 700; font-family: monospace; font-size: 12px; }
         .peak-ok { opacity: 0.75; font-family: monospace; font-size: 12px; }
+        .route-warn { background: #b9770e; color: #ffffff; font-weight: 700; }
         """
         prov = Gtk.CssProvider()
         prov.load_from_data(css)
@@ -287,7 +319,7 @@ class SystemEQ(Gtk.Window):
         self.add(outer)
 
         # Top header bar
-        hdr = Gtk.Box(spacing=8)
+        hdr = Gtk.Box(spacing=6)
         title = Gtk.Label(label="System EQ")
         title.get_style_context().add_class("eq-title")
         hdr.pack_start(title, False, False, 0)
@@ -304,20 +336,32 @@ class SystemEQ(Gtk.Window):
         self.peak_lbl.get_style_context().add_class("peak-ok")
         hdr.pack_start(self.peak_lbl, False, False, 4)
 
+        self.route_btn = Gtk.Button(label="Route Audio")
+        self.route_btn.get_style_context().add_class("route-warn")
+        self.route_btn.set_tooltip_text("Default sink is not System EQ — click to route audio through EQ")
+        self.route_btn.connect("clicked", self.on_route_audio)
+        hdr.pack_start(self.route_btn, False, False, 4)
+
         self.byp_btn = Gtk.ToggleButton(label="Bypass")
         self.byp_btn.set_tooltip_text("Toggle EQ Bypass (Shortcut: B)")
         self.byp_btn.connect("toggled", self.on_bypass)
         hdr.pack_end(self.byp_btn, False, False, 0)
 
         self.ab_btn = Gtk.Button(label="Slot: A")
-        self.ab_btn.set_tooltip_text("Switch between A and B curves (Shortcut: A)")
+        self.ab_btn.set_tooltip_text("Left-click: switch A/B (Shortcut: A) | Right-click: clone A → B")
         self.ab_btn.connect("clicked", self.on_ab_toggle)
+        self.ab_btn.connect("button-press-event", self.on_ab_right_click)
         hdr.pack_end(self.ab_btn, False, False, 0)
 
         self.auto_btn = Gtk.ToggleButton(label="Auto-Profile")
         self.auto_btn.set_tooltip_text("Automatically save & switch EQ per output device (Speakers vs Bluetooth)")
         self.auto_btn.connect("toggled", self.on_auto_profile)
         hdr.pack_end(self.auto_btn, False, False, 0)
+
+        self.mini_btn = Gtk.ToggleButton(label="Mini")
+        self.mini_btn.set_tooltip_text("Toggle compact curve-only mini-mode (Shortcut: M)")
+        self.mini_btn.connect("toggled", self.on_mini_toggle)
+        hdr.pack_end(self.mini_btn, False, False, 0)
 
         outer.pack_start(hdr, False, False, 0)
 
@@ -337,10 +381,10 @@ class SystemEQ(Gtk.Window):
         self.canvas.connect("motion-notify-event", self.on_canvas_motion)
         self.canvas.connect("scroll-event", self.on_canvas_scroll)
         self.canvas.connect("leave-notify-event", self.on_canvas_leave)
-        outer.pack_start(self.canvas, False, True, 0)
+        outer.pack_start(self.canvas, True, True, 0)
 
         # 10-band sliders
-        row = Gtk.Box(spacing=4, homogeneous=True)
+        self.sliders_row = Gtk.Box(spacing=4, homogeneous=True)
         for i, (_, f_lbl) in enumerate(BANDS):
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             vl = Gtk.Label(label="+0.0")
@@ -363,14 +407,14 @@ class SystemEQ(Gtk.Window):
             col.pack_start(fl, False, False, 0)
             self.val_labels.append(vl)
             self.sliders.append(s)
-            row.pack_start(col, True, True, 0)
-        outer.pack_start(row, True, True, 0)
+            self.sliders_row.pack_start(col, True, True, 0)
+        outer.pack_start(self.sliders_row, True, True, 0)
 
         # Intensity / Scale bar
-        sc_bar = Gtk.Box(spacing=8)
+        self.scale_bar = Gtk.Box(spacing=8)
         sc_lbl = Gtk.Label(label="Intensity:")
         sc_lbl.get_style_context().add_class("eq-freq")
-        sc_bar.pack_start(sc_lbl, False, False, 0)
+        self.scale_bar.pack_start(sc_lbl, False, False, 0)
 
         self.scale_slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 5)
         self.scale_slider.set_value(100)
@@ -378,24 +422,24 @@ class SystemEQ(Gtk.Window):
         self.scale_slider.add_mark(100, Gtk.PositionType.BOTTOM, None)
         self.scale_slider.connect("value-changed", self.on_scale_change)
         self.scale_slider.connect("button-press-event", self.on_scale_dbl)
-        sc_bar.pack_start(self.scale_slider, True, True, 0)
+        self.scale_bar.pack_start(self.scale_slider, True, True, 0)
 
         self.scale_val_lbl = Gtk.Label(label="100%")
         self.scale_val_lbl.get_style_context().add_class("eq-val")
         self.scale_val_lbl.set_width_chars(5)
-        sc_bar.pack_start(self.scale_val_lbl, False, False, 0)
+        self.scale_bar.pack_start(self.scale_val_lbl, False, False, 0)
 
         undo_btn = Gtk.Button(label="↶")
         undo_btn.set_tooltip_text("Undo (Ctrl+Z)")
         undo_btn.connect("clicked", lambda _: self.undo())
-        sc_bar.pack_start(undo_btn, False, False, 0)
+        self.scale_bar.pack_start(undo_btn, False, False, 0)
 
         redo_btn = Gtk.Button(label="↷")
         redo_btn.set_tooltip_text("Redo (Ctrl+Y)")
         redo_btn.connect("clicked", lambda _: self.redo())
-        sc_bar.pack_start(redo_btn, False, False, 0)
+        self.scale_bar.pack_start(redo_btn, False, False, 0)
 
-        outer.pack_start(sc_bar, False, False, 0)
+        outer.pack_start(self.scale_bar, False, False, 0)
 
         # Preset & Action toolbar
         bar = Gtk.Box(spacing=6)
@@ -403,10 +447,15 @@ class SystemEQ(Gtk.Window):
         self.combo.connect("changed", self.on_preset_selected)
         bar.pack_start(self.combo, True, True, 0)
 
-        imp_btn = Gtk.Button(label="Import .txt")
+        imp_btn = Gtk.Button(label="Import")
         imp_btn.set_tooltip_text("Import Equalizer APO / AutoEQ .txt profile")
         imp_btn.connect("clicked", self.on_import_apo)
         bar.pack_start(imp_btn, False, False, 0)
+
+        exp_btn = Gtk.Button(label="Export")
+        exp_btn.set_tooltip_text("Export current curve as Equalizer APO .txt")
+        exp_btn.connect("clicked", self.on_export_apo)
+        bar.pack_start(exp_btn, False, False, 0)
 
         save_btn = Gtk.Button(label="Save")
         save_btn.set_tooltip_text("Save current curve as custom preset (Ctrl+S)")
@@ -430,6 +479,23 @@ class SystemEQ(Gtk.Window):
 
         outer.pack_start(bar, False, False, 0)
         self.refresh_presets()
+
+    def update_route_btn(self):
+        routed = is_routed_to_eq()
+        self.route_btn.set_visible(not routed)
+
+    def on_route_audio(self, _):
+        route_audio_to_eq()
+        self.update_route_btn()
+
+    def on_mini_toggle(self, btn):
+        self.mini_mode = btn.get_active()
+        self.sliders_row.set_visible(not self.mini_mode)
+        self.scale_bar.set_visible(not self.mini_mode)
+        if self.mini_mode:
+            self.resize(680, 265)
+        else:
+            self.resize(740, 540)
 
     def current_gains(self):
         return [round(s.get_value(), 1) for s in self.sliders]
@@ -621,6 +687,24 @@ class SystemEQ(Gtk.Window):
                 print("Import error:", e)
         dlg.destroy()
 
+    def on_export_apo(self, _):
+        dlg = Gtk.FileChooserDialog(
+            title="Export Equalizer APO .txt",
+            parent=self,
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        dlg.set_do_overwrite_confirmation(True)
+        name = self.combo.get_active_text() or "SystemEQ-curve"
+        dlg.set_current_name(f"{name}.txt")
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            if not path.endswith(".txt"):
+                path += ".txt"
+            with open(path, "w") as f:
+                f.write(export_apo_txt(self.effective_gains()))
+        dlg.destroy()
+
     def on_save_preset(self, _):
         dlg = Gtk.Dialog(title="Save Custom Preset", transient_for=self, flags=0)
         dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
@@ -674,6 +758,16 @@ class SystemEQ(Gtk.Window):
         self.ab_btn.set_label(f"Slot: {self.slot}")
         self.set_all(self.slots[self.slot], record_undo=False)
 
+    def on_ab_right_click(self, btn, ev):
+        if ev.type == Gdk.EventType.BUTTON_PRESS and ev.button == 3:
+            other = "B" if self.slot == "A" else "A"
+            self.slots[other] = list(self.current_gains())
+            self.save_state()
+            btn.set_label(f"Cloned {self.slot}→{other}")
+            GLib.timeout_add(1100, lambda: (btn.set_label(f"Slot: {self.slot}"), False)[1])
+            return True
+        return False
+
     def on_auto_profile(self, btn):
         self.auto_profile = btn.get_active()
         if self.auto_profile:
@@ -681,6 +775,7 @@ class SystemEQ(Gtk.Window):
         self.save_state()
 
     def poll_device(self):
+        self.update_route_btn()
         new_dev = detect_output_device()
         if new_dev != self.current_dev:
             if self.auto_profile:
@@ -716,6 +811,9 @@ class SystemEQ(Gtk.Window):
             return True
         if not ctrl and key in ("a", "A"):
             self.on_ab_toggle(None)
+            return True
+        if not ctrl and key in ("m", "M"):
+            self.mini_btn.set_active(not self.mini_mode)
             return True
         return False
 
@@ -758,10 +856,7 @@ class SystemEQ(Gtk.Window):
     def on_canvas_motion(self, _, ev):
         if self.drag_idx is not None:
             target_db = self.y_to_db(ev.y)
-            if self.scale > 0.05:
-                base_db = max(-12.0, min(12.0, target_db / self.scale))
-            else:
-                base_db = target_db
+            base_db = max(-12.0, min(12.0, target_db / self.scale)) if self.scale > 0.05 else target_db
             step = 0.1 if (ev.state & Gdk.ModifierType.SHIFT_MASK) else 0.5
             snapped = round(base_db / step) * step
             self.sliders[self.drag_idx].set_value(snapped)
@@ -801,7 +896,6 @@ class SystemEQ(Gtk.Window):
         pw, ph = max(1, w - pad_l - pad_r), max(1, h - pad_t - pad_b)
         self.plot_geom = (pad_l, pad_r, pad_t, pad_b, w, h)
 
-        # Dark slate rounded background
         r = 8
         cr.new_sub_path()
         cr.arc(w - r, r, r, -math.pi/2, 0)
@@ -822,7 +916,6 @@ class SystemEQ(Gtk.Window):
             clamped = max(-15.0, min(15.0, db))
             return pad_t + (15.0 - clamped) / 30.0 * ph
 
-        # Horizontal dB grid
         cr.select_font_face("monospace", 0, 0)
         cr.set_font_size(10)
         for db in (12, 6, 0, -6, -12):
@@ -836,7 +929,6 @@ class SystemEQ(Gtk.Window):
             cr.move_to(4, y + 3)
             cr.show_text(f"{db:+d}" if db != 0 else " 0")
 
-        # Vertical frequency grid
         for f, lbl in zip(FREQS, [x[1] for x in BANDS]):
             x = fx(f)
             cr.set_source_rgba(1, 1, 1, 0.07)
@@ -849,7 +941,6 @@ class SystemEQ(Gtk.Window):
             cr.move_to(x - ext.width / 2, h - 6)
             cr.show_text(lbl)
 
-        # Compute & draw effective frequency response curve
         eff = self.effective_gains()
         steps = 140
         eval_freqs = [10 ** (log_min + (log_max - log_min) * i / (steps - 1)) for i in range(steps)]
@@ -858,7 +949,6 @@ class SystemEQ(Gtk.Window):
         zero_y = gy(0)
         pts = [(fx(f), gy(db)) for f, db in zip(eval_freqs, resp)]
 
-        # Shaded fill under curve
         cr.move_to(pts[0][0], zero_y)
         for x, y in pts:
             cr.line_to(x, y)
@@ -867,7 +957,6 @@ class SystemEQ(Gtk.Window):
         cr.set_source_rgba(0.6, 0.65, 0.7, 0.10) if self.byp else cr.set_source_rgba(0.30, 0.65, 1.0, 0.18)
         cr.fill()
 
-        # Curve stroke
         cr.move_to(*pts[0])
         for x, y in pts[1:]:
             cr.line_to(x, y)
@@ -881,7 +970,6 @@ class SystemEQ(Gtk.Window):
         cr.stroke()
         cr.set_dash([])
 
-        # Interactive control dots
         self.node_coords = []
         active_i = self.drag_idx if self.drag_idx is not None else self.hover_idx
         for i, (f, g) in enumerate(zip(FREQS, eff)):
@@ -902,7 +990,6 @@ class SystemEQ(Gtk.Window):
                 cr.set_source_rgb(0.30, 0.68, 1.0)
             cr.fill()
 
-        # Live hover/drag badge
         if active_i is not None:
             nx, ny = self.node_coords[active_i]
             txt = f"{BANDS[active_i][1]}Hz {eff[active_i]:+.1f}dB"
