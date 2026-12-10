@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-import gi, subprocess, json, os, re, math, threading, time
+import gi, subprocess, json, os, re, math, threading, time, struct, shutil
+try:
+    import numpy as np
+except ImportError:
+    np = None
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 try:
@@ -305,10 +309,148 @@ def load_custom_presets():
                 pass
     return custom
 
+
+def _py_fft(x):
+    n = len(x)
+    if n <= 1:
+        return x
+    even = _py_fft(x[0::2])
+    odd = _py_fft(x[1::2])
+    out = [0j] * n
+    for k in range(n // 2):
+        t = complex(math.cos(-2.0 * math.pi * k / n), math.sin(-2.0 * math.pi * k / n)) * odd[k]
+        out[k] = even[k] + t
+        out[k + n // 2] = even[k] - t
+    return out
+
+class SpectrumAnalyzer:
+    def __init__(self, n_bins=72, fs=48000):
+        self.n_fft = 4096 if np is not None else 1024
+        self.n_bins = n_bins
+        self.fs = fs
+        self.bins = [0.0] * n_bins
+        self.peaks = [0.0] * n_bins
+        self.running = False
+        self.active = False
+        self.proc = None
+        self.win = [0.5 * (1.0 - math.cos(2.0 * math.pi * i / (self.n_fft - 1))) for i in range(self.n_fft)]
+        self.win_np = np.array(self.win, dtype=np.float32) if np is not None else None
+        log_min, log_max = math.log10(20.0), math.log10(20000.0)
+        self.bin_freqs = [10 ** (log_min + (log_max - log_min) * i / (n_bins - 1)) for i in range(n_bins)]
+        # Precompute 4.5 dB/oct pink-noise tilt (centered at 1 kHz) & fractional FFT indices
+        self.tilts = [4.5 * math.log2(f / 1000.0) for f in self.bin_freqs]
+        self.k_pos = [max(1.0, min(self.n_fft / 2.0 - 1.001, f * self.n_fft / fs)) for f in self.bin_freqs]
+        edges = [10 ** (log_min + (log_max - log_min) * i / n_bins) for i in range(n_bins + 1)]
+        max_k = self.n_fft // 2
+        self.ranges = []
+        for i in range(n_bins):
+            k0 = max(1, int(edges[i] * self.n_fft / fs))
+            k1 = max(k0 + 1, min(max_k, int(math.ceil(edges[i + 1] * self.n_fft / fs))))
+            self.ranges.append((k0, k1))
+
+    def start(self):
+        if self.running: return
+        self.running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+        self.active = False
+        if self.proc:
+            try: self.proc.terminate()
+            except Exception: pass
+            self.proc = None
+        self.bins = [0.0] * self.n_bins
+        self.peaks = [0.0] * self.n_bins
+
+    def _spawn(self):
+        if shutil.which("parec"):
+            cmd = ["parec", "-d", "sys_eq_input.monitor", "--format=float32le",
+                   f"--rate={self.fs}", "--channels=1", "--latency-msec=25"]
+        else:
+            cmd = ["pw-cat", "--record", "-P", "stream.capture.sink=true", "--target", "sys_eq_input",
+                   "--raw", "--format", "f32", "--rate", str(self.fs), "--channels", "1", "-"]
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def _loop(self):
+        hop = self.n_fft // 2  # 50% overlap for silky 24-48 Hz frame updates
+        hop_bytes = hop * 4
+        scale = 2.0 / self.n_fft
+        ring = bytearray(self.n_fft * 4)
+        while self.running:
+            try:
+                self.proc = self._spawn()
+                buf = bytearray()
+                while self.running and self.proc and self.proc.poll() is None:
+                    data = self.proc.stdout.read(hop_bytes - len(buf))
+                    if not data: break
+                    buf.extend(data)
+                    if len(buf) < hop_bytes: continue
+                    ring = ring[hop_bytes:] + buf[:hop_bytes]
+                    del buf[:hop_bytes]
+                    raw = bytes(ring)
+                    if np is not None:
+                        samples = np.frombuffer(raw, dtype=np.float32)
+                        if float(np.max(np.abs(samples))) < 1e-5:
+                            self._decay(); continue
+                        mags = np.abs(np.fft.rfft(samples * self.win_np)) * scale
+                    else:
+                        samples = struct.unpack(f"<{self.n_fft}f", raw)
+                        if max(abs(x) for x in samples) < 1e-5:
+                            self._decay(); continue
+                        spec = _py_fft([complex(s * w, 0.0) for s, w in zip(samples, self.win)])
+                        mags = [abs(c) * scale for c in spec[:self.n_fft // 2 + 1]]
+
+                    raw_bins = []
+                    for i, (k0, k1) in enumerate(self.ranges):
+                        if k1 - k0 <= 2:
+                            kf = self.k_pos[i]
+                            ki = int(kf)
+                            frac = kf - ki
+                            pk = float(mags[ki]) * (1.0 - frac) + float(mags[ki + 1]) * frac
+                        else:
+                            pk = float(np.max(mags[k0:k1])) if np is not None else max(mags[k0:k1])
+                        db = 20.0 * math.log10(pk + 1e-9) + self.tilts[i]
+                        raw_bins.append(max(0.0, min(1.0, (db + 64.0) / 56.0)))
+
+                    # 3-point spatial smoothing so spectrum is organic & liquid-smooth
+                    sm = [
+                        0.22 * raw_bins[max(0, i - 1)] + 0.56 * raw_bins[i] + 0.22 * raw_bins[min(self.n_bins - 1, i + 1)]
+                        for i in range(self.n_bins)
+                    ]
+                    prev = self.bins
+                    self.bins = [
+                        (0.65 * nv + 0.35 * ov) if nv > ov else (ov * 0.86)
+                        for nv, ov in zip(sm, prev)
+                    ]
+                    self.peaks = [
+                        max(nv, pk - 0.008) for nv, pk in zip(self.bins, self.peaks)
+                    ]
+                    self.active = True
+            except Exception:
+                pass
+            if self.proc:
+                try: self.proc.terminate()
+                except Exception: pass
+                self.proc = None
+            if self.running:
+                self._decay(); time.sleep(0.5)
+
+    def _decay(self):
+        if any(v > 0.004 for v in self.bins) or any(p > 0.004 for p in self.peaks):
+            self.bins = [v * 0.82 if v > 0.004 else 0.0 for v in self.bins]
+            self.peaks = [max(0.0, p - 0.014) for p in self.peaks]
+            self.active = True
+        else:
+            self.bins = [0.0] * self.n_bins
+            self.peaks = [0.0] * self.n_bins
+            self.active = False
+
 class SystemEQ(Gtk.Window):
     def __init__(self):
         super().__init__(title="System EQ")
-        self.set_default_size(820, 560)
+        self.set_default_size(860, 560)
+        self.set_resizable(True)
         self.set_border_width(14)
         self.get_style_context().add_class("eq-window")
         self.connect("destroy", self.on_quit)
@@ -331,6 +473,8 @@ class SystemEQ(Gtk.Window):
         self.drag_idx = None
         self.hover_idx = None
         self.node_coords = []
+        self.fft_enabled = True
+        self.analyzer = SpectrumAnalyzer()
         self.plot_geom = (36, 14, 20, 24, 600, 190)
 
         self.timer = None
@@ -347,6 +491,9 @@ class SystemEQ(Gtk.Window):
         self.show_all()
         self.update_route_btn()
         GLib.timeout_add_seconds(2, self.poll_device)
+        GLib.timeout_add(33, self.on_spec_tick)
+        if self.fft_enabled:
+            self.analyzer.start()
 
     def set_band_spec(self, n):
         self.band_count = n
@@ -354,6 +501,8 @@ class SystemEQ(Gtk.Window):
 
     def apply_css(self):
         css = b"""
+        paned > separator { min-height: 6px; background-color: transparent; }
+        paned > separator:hover { background-color: rgba(56, 189, 248, 0.25); border-radius: 3px; }
         window.eq-window {
             background-color: #0e1218;
             color: #e2e8f0;
@@ -584,6 +733,13 @@ class SystemEQ(Gtk.Window):
         self.mini_btn.connect("toggled", self.on_mini_toggle)
         hdr.pack_end(self.mini_btn, False, False, 0)
 
+        self.spec_btn = Gtk.ToggleButton(label="Spectrum")
+        self.spec_btn.get_style_context().add_class("toggle-cyan")
+        self.spec_btn.set_active(True)
+        self.spec_btn.set_tooltip_text("Toggle live FFT spectrum analyzer (S)")
+        self.spec_btn.connect("toggled", self.on_spec_toggle)
+        hdr.pack_end(self.spec_btn, False, False, 0)
+
         self.band_combo = Gtk.ComboBoxText()
         for n in (10, 15, 31):
             self.band_combo.append(str(n), f"{n}-Band")
@@ -594,9 +750,12 @@ class SystemEQ(Gtk.Window):
 
         outer.pack_start(hdr, False, False, 0)
 
-        # Interactive Cairo EQ Curve inside dark studio card
+        # Draggable vertical splitter so user can resize graph vs faders freely
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self.paned.set_wide_handle(True)
+
         self.canvas = Gtk.DrawingArea()
-        self.canvas.set_size_request(-1, 195)
+        self.canvas.set_size_request(320, 120)
         self.canvas.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
@@ -610,15 +769,20 @@ class SystemEQ(Gtk.Window):
         self.canvas.connect("motion-notify-event", self.on_canvas_motion)
         self.canvas.connect("scroll-event", self.on_canvas_scroll)
         self.canvas.connect("leave-notify-event", self.on_canvas_leave)
-        outer.pack_start(self.canvas, True, True, 0)
+        self.paned.pack1(self.canvas, True, True)
 
-        # Mixing-console faders card
+        # Mixing-console faders card inside auto-scroll so window can shrink smoothly
         self.fader_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.fader_card.get_style_context().add_class("eq-card")
+        self.fader_scroll = Gtk.ScrolledWindow()
+        self.fader_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        self.fader_scroll.set_min_content_height(110)
         self.sliders_row = Gtk.Box(spacing=0, homogeneous=True)
-        self.sliders_row.set_size_request(-1, 185)
-        self.fader_card.pack_start(self.sliders_row, True, True, 0)
-        outer.pack_start(self.fader_card, True, True, 0)
+        self.fader_scroll.add(self.sliders_row)
+        self.fader_card.pack_start(self.fader_scroll, True, True, 0)
+        self.paned.pack2(self.fader_card, True, True)
+        self.paned.set_position(210)
+        outer.pack_start(self.paned, True, True, 0)
         self.rebuild_sliders()
 
         # Bottom controls card (Intensity + Presets)
@@ -789,7 +953,23 @@ class SystemEQ(Gtk.Window):
         self.status_lbl.get_style_context().remove_class("status-busy")
         self.update_status(ok)
         self.update_route_btn()
+        if self.fft_enabled:
+            self.analyzer.stop()
+            self.analyzer.start()
         return False
+
+    def on_spec_toggle(self, btn):
+        self.fft_enabled = btn.get_active()
+        if self.fft_enabled:
+            self.analyzer.start()
+        else:
+            self.analyzer.stop()
+        self.canvas.queue_draw()
+
+    def on_spec_tick(self):
+        if self.fft_enabled and self.analyzer.active:
+            self.canvas.queue_draw()
+        return True
 
     def update_route_btn(self):
         self.route_btn.set_visible(not is_routed_to_eq())
@@ -1071,6 +1251,7 @@ class SystemEQ(Gtk.Window):
         if not ctrl and key in ("b", "B"): self.byp_btn.set_active(not self.byp); return True
         if not ctrl and key in ("a", "A"): self.on_ab_toggle(None); return True
         if not ctrl and key in ("m", "M"): self.mini_btn.set_active(not self.mini_mode); return True
+        if not ctrl and key in ("s", "S"): self.spec_btn.set_active(not self.fft_enabled); return True
         return False
 
     def nearest_node(self, x, y):
@@ -1084,7 +1265,7 @@ class SystemEQ(Gtk.Window):
     def y_to_db(self, y):
         _, _, pad_t, pad_b, _, h = self.plot_geom
         ph = max(1, h - pad_t - pad_b)
-        return max(-12.0, min(12.0, 15.0 - (y - pad_t) / ph * 30.0))
+        return max(-12.0, min(12.0, 18.0 - (y - pad_t) / ph * 36.0))
 
     def on_canvas_press(self, _, ev):
         idx = self.nearest_node(ev.x, ev.y)
@@ -1156,7 +1337,7 @@ class SystemEQ(Gtk.Window):
         f_min, f_max = 18.0, 22000.0
         log_min, log_max = math.log10(f_min), math.log10(f_max)
         def fx(f): return pad_l + (math.log10(f) - log_min) / (log_max - log_min) * pw
-        def gy(db): return pad_t + (15.0 - max(-15.0, min(15.0, db))) / 30.0 * ph
+        def gy(db): return pad_t + (18.0 - max(-18.0, min(18.0, db))) / 36.0 * ph
 
         # Subtle frequency zone headers along top
         cr.select_font_face("sans-serif", 0, 1)
@@ -1193,6 +1374,50 @@ class SystemEQ(Gtk.Window):
                 ext = cr.text_extents(lbl)
                 cr.move_to(x - ext.width / 2, h - 7)
                 cr.show_text(lbl)
+
+        # Smooth Cubic-Bezier FFT Spectrum Analyzer + Peak-Hold behind the EQ curve
+        if self.fft_enabled and (any(v > 0.004 for v in self.analyzer.bins) or any(p > 0.004 for p in self.analyzer.peaks)):
+            bot_y = h - pad_b
+            def trace_smooth(points):
+                cr.move_to(*points[0])
+                for i in range(len(points) - 1):
+                    p0 = points[max(0, i - 1)]
+                    p1 = points[i]
+                    p2 = points[i + 1]
+                    p3 = points[min(len(points) - 1, i + 2)]
+                    c1x = p1[0] + (p2[0] - p0[0]) / 6.0
+                    c1y = min(bot_y, max(pad_t, p1[1] + (p2[1] - p0[1]) / 6.0))
+                    c2x = p2[0] - (p3[0] - p1[0]) / 6.0
+                    c2y = min(bot_y, max(pad_t, p2[1] - (p3[1] - p1[1]) / 6.0))
+                    cr.curve_to(c1x, c1y, c2x, c2y, p2[0], p2[1])
+
+            s_pts = [(fx(f), bot_y - v * ph * 0.94) for f, v in zip(self.analyzer.bin_freqs, self.analyzer.bins)]
+            trace_smooth(s_pts)
+            cr.line_to(s_pts[-1][0], bot_y)
+            cr.line_to(s_pts[0][0], bot_y)
+            cr.close_path()
+            if cairo is not None:
+                sgrad = cairo.LinearGradient(0, pad_t, 0, bot_y)
+                sgrad.add_color_stop_rgba(0.0, 0.85, 0.35, 0.98, 0.42)
+                sgrad.add_color_stop_rgba(0.45, 0.50, 0.36, 0.96, 0.24)
+                sgrad.add_color_stop_rgba(1.0, 0.22, 0.74, 0.97, 0.02)
+                cr.set_source(sgrad)
+            else:
+                cr.set_source_rgba(0.55, 0.36, 0.96, 0.22)
+            cr.fill()
+
+            # Glowing spectrum crest line
+            trace_smooth(s_pts)
+            cr.set_source_rgba(0.76, 0.48, 1.0, 0.65)
+            cr.set_line_width(1.4)
+            cr.stroke()
+
+            # Floating peak-hold ghost line
+            pk_pts = [(fx(f), bot_y - p * ph * 0.94) for f, p in zip(self.analyzer.bin_freqs, self.analyzer.peaks)]
+            trace_smooth(pk_pts)
+            cr.set_source_rgba(0.92, 0.72, 1.0, 0.28)
+            cr.set_line_width(1.0)
+            cr.stroke()
 
         # Curve calculation (220 pts for silky smooth curve)
         eff = self.effective_gains()
@@ -1325,6 +1550,7 @@ class SystemEQ(Gtk.Window):
         self.set_all(self.slots["A"], persist=False, record_undo=False)
 
     def on_quit(self, _):
+        self.analyzer.stop()
         gains = self.current_gains()
         self.slots[self.slot] = gains
         if self.auto_profile: self.device_profiles[self.current_dev] = gains
