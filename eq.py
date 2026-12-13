@@ -374,6 +374,8 @@ class SpectrumAnalyzer:
         self.fs = fs
         self.bins = [0.0] * n_bins
         self.peaks = [0.0] * n_bins
+        self.vu = 0.0
+        self.vu_peak = 0.0
         self.running = False
         self.active = False
         self.proc = None
@@ -406,6 +408,8 @@ class SpectrumAnalyzer:
             self.proc = None
         self.bins = [0.0] * self.n_bins
         self.peaks = [0.0] * self.n_bins
+        self.vu = 0.0
+        self.vu_peak = 0.0
 
     def _spawn(self):
         if shutil.which("parec"):
@@ -435,15 +439,24 @@ class SpectrumAnalyzer:
                     raw = bytes(ring)
                     if np is not None:
                         samples = np.frombuffer(raw, dtype=np.float32)
-                        if float(np.max(np.abs(samples))) < 1e-5:
+                        pk_s = float(np.max(np.abs(samples)))
+                        if pk_s < 1e-5:
                             self._decay(); continue
+                        rms_s = float(np.sqrt(np.mean(samples * samples)))
                         mags = np.abs(np.fft.rfft(samples * self.win_np)) * scale
                     else:
                         samples = struct.unpack(f"<{self.n_fft}f", raw)
-                        if max(abs(x) for x in samples) < 1e-5:
+                        pk_s = max(abs(x) for x in samples)
+                        if pk_s < 1e-5:
                             self._decay(); continue
+                        rms_s = math.sqrt(sum(x * x for x in samples) / len(samples))
                         spec = _py_fft([complex(s * w, 0.0) for s, w in zip(samples, self.win)])
                         mags = [abs(c) * scale for c in spec[:self.n_fft // 2 + 1]]
+
+                    vu_new = max(0.0, min(1.0, (20.0 * math.log10(rms_s + 1e-9) + 52.0) / 52.0))
+                    pk_new = max(0.0, min(1.0, (20.0 * math.log10(pk_s + 1e-9) + 52.0) / 52.0))
+                    self.vu = (0.70 * vu_new + 0.30 * self.vu) if vu_new > self.vu else (self.vu * 0.85)
+                    self.vu_peak = max(pk_new, self.vu_peak - 0.012)
 
                     raw_bins = []
                     for i, (k0, k1) in enumerate(self.ranges):
@@ -484,10 +497,14 @@ class SpectrumAnalyzer:
         if any(v > 0.004 for v in self.bins) or any(p > 0.004 for p in self.peaks):
             self.bins = [v * 0.82 if v > 0.004 else 0.0 for v in self.bins]
             self.peaks = [max(0.0, p - 0.014) for p in self.peaks]
+            self.vu = self.vu * 0.80 if self.vu > 0.004 else 0.0
+            self.vu_peak = max(0.0, self.vu_peak - 0.018)
             self.active = True
         else:
             self.bins = [0.0] * self.n_bins
             self.peaks = [0.0] * self.n_bins
+            self.vu = 0.0
+            self.vu_peak = 0.0
             self.active = False
 
 class SystemEQ(Gtk.Window):
@@ -495,6 +512,7 @@ class SystemEQ(Gtk.Window):
         super().__init__(title="System EQ")
         self.set_default_size(860, 560)
         self.set_resizable(True)
+        self.set_icon_name("multimedia-volume-control")
         self.set_border_width(14)
         self.get_style_context().add_class("eq-window")
         self.connect("destroy", self.on_quit)
@@ -830,8 +848,25 @@ class SystemEQ(Gtk.Window):
         self.paned.pack1(self.canvas, True, True)
 
         # Mixing-console faders card inside auto-scroll so window can shrink smoothly
-        self.fader_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.fader_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         self.fader_card.get_style_context().add_class("eq-card")
+
+        ruler = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        ruler.set_size_request(26, -1)
+        ruler.set_margin_top(16)
+        ruler.set_margin_bottom(16)
+        for rtxt in ("+12", "0", "-12"):
+            rl = Gtk.Label(label=rtxt)
+            rl.get_style_context().add_class("eq-val")
+            rl.set_xalign(1.0)
+            if rtxt == "+12":
+                ruler.pack_start(rl, False, False, 0)
+            elif rtxt == "0":
+                ruler.pack_start(rl, True, True, 0)
+            else:
+                ruler.pack_end(rl, False, False, 0)
+        self.fader_card.pack_start(ruler, False, False, 2)
+
         self.fader_scroll = Gtk.ScrolledWindow()
         self.fader_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         self.fader_scroll.set_min_content_height(110)
@@ -1118,11 +1153,14 @@ class SystemEQ(Gtk.Window):
     def refresh_presets(self, select_name=None):
         self.updating_combo = True
         self.combo.remove_all()
+        self.combo.append_text("Custom (unsaved)")
         all_names = list(BUILTIN_PRESETS_10.keys()) + list(self.custom_presets.keys())
         for name in all_names:
             self.combo.append_text(name)
         if select_name and select_name in all_names:
-            self.combo.set_active(all_names.index(select_name))
+            self.combo.set_active(all_names.index(select_name) + 1)
+        else:
+            self.combo.set_active(0)
         self.updating_combo = False
         self.update_delete_btn()
 
@@ -1142,7 +1180,7 @@ class SystemEQ(Gtk.Window):
             if vals and len(vals) == len(gains) and all(abs(a - b) < 0.05 for a, b in zip(gains, vals)):
                 match = name; break
         self.updating_combo = True
-        self.combo.set_active(all_names.index(match) if match else -1)
+        self.combo.set_active(all_names.index(match) + 1 if match else 0)
         self.updating_combo = False
         self.update_delete_btn()
 
@@ -1425,7 +1463,7 @@ class SystemEQ(Gtk.Window):
     def on_draw(self, widget, cr):
         w = widget.get_allocated_width()
         h = widget.get_allocated_height()
-        pad_l, pad_r, pad_t, pad_b = 36, 16, 22, 24
+        pad_l, pad_r, pad_t, pad_b = 36, 26, 22, 24
         pw, ph = max(1, w - pad_l - pad_r), max(1, h - pad_t - pad_b)
         self.plot_geom = (pad_l, pad_r, pad_t, pad_b, w, h)
 
@@ -1582,6 +1620,29 @@ class SystemEQ(Gtk.Window):
             elif i == active_i: cr.set_source_rgb(0.90, 0.98, 1.0)
             elif g < -0.1: cr.set_source_rgb(0.98, 0.57, 0.24)
             else: cr.set_source_rgb(0.22, 0.74, 0.97)
+            cr.fill()
+
+        # Live Output VU Meter on right edge of graph
+        vx, vw = w - 16, 6
+        cr.set_source_rgba(0.04, 0.06, 0.09, 0.9)
+        cr.rectangle(vx, pad_t, vw, ph)
+        cr.fill()
+        if self.fft_enabled and (self.analyzer.vu > 0.004 or self.analyzer.vu_peak > 0.004):
+            vh = self.analyzer.vu * ph
+            if cairo is not None:
+                vgrad = cairo.LinearGradient(0, pad_t, 0, pad_t + ph)
+                vgrad.add_color_stop_rgb(0.0, 0.94, 0.27, 0.27)
+                vgrad.add_color_stop_rgb(0.25, 0.96, 0.62, 0.04)
+                vgrad.add_color_stop_rgb(0.65, 0.13, 0.77, 0.37)
+                vgrad.add_color_stop_rgb(1.0, 0.09, 0.50, 0.28)
+                cr.set_source(vgrad)
+            else:
+                cr.set_source_rgb(0.13, 0.77, 0.37)
+            cr.rectangle(vx, pad_t + ph - vh, vw, vh)
+            cr.fill()
+            py = pad_t + ph - self.analyzer.vu_peak * ph
+            cr.set_source_rgba(0.95, 0.98, 1.0, 0.85)
+            cr.rectangle(vx, max(pad_t, py - 1.5), vw, 2.0)
             cr.fill()
 
         # Floating hover/drag readout pill
