@@ -98,12 +98,24 @@ def node_id(force=False):
         cache["id"] = find_node()
     return cache["id"]
 
-def apply_batch(gains, band_names):
+LIMITER_SO = "/usr/lib/ladspa/fast_lookahead_limiter_1913.so"
+
+def apply_batch(gains, band_names, smart_clean=True, boost_db=0.0, eq_peak_db=0.0):
+    hp_freq = 30.0 if smart_clean else 10.0
+    lim_in = max(-20.0, min(20.0, round(boost_db - (eq_peak_db if smart_clean else 0.0), 2)))
+    lim_ceil = -0.5 if smart_clean else 0.0
     for attempt in range(2):
         n = node_id(force=(attempt == 1))
         if n is None:
             return False
-        pairs = " ".join(f'"{b}:Gain" {float(round(g, 2))}' for b, g in zip(band_names, gains))
+        items = []
+        for b, g in zip(band_names, gains):
+            gv = float(round(g, 2))
+            items.append(f'"{b}_L:Gain" {gv} "{b}_R:Gain" {gv}')
+        items.append(f'"hp_L:Freq" {hp_freq} "hp_R:Freq" {hp_freq}')
+        if os.path.exists(LIMITER_SO):
+            items.append(f'"limiter:Input gain (dB)" {lim_in} "limiter:Limit (dB)" {lim_ceil} "limiter:Release time (s)" 0.18')
+        pairs = " ".join(items)
         res = subprocess.run(["pw-cli", "s", str(n), "Props", f"{{ params = [ {pairs} ] }}"], capture_output=True)
         if res.returncode == 0:
             return True
@@ -162,19 +174,49 @@ def device_label(dev_name):
     if "alsa" in low or "pci" in low: return "Speakers"
     return dev_name[:14]
 
-def save_config(g, band_count=None):
+def save_config(g, band_count=None, smart_clean=True, boost_db=0.0, eq_peak_db=0.0):
     n = band_count or len(g)
     names, _, freqs, q, kinds = get_band_spec(n)
     os.makedirs(CONF_DIR, exist_ok=True)
-    nodes = "".join(
-        f'        {{ type = builtin, name = "{names[i]}", label = {kinds[i]}, '
-        f'control = {{ "Freq" = {float(freqs[i])}, "Q" = {float(q[i])}, "Gain" = {float(round(g[i], 2))} }} }}\n'
-        for i in range(n)
-    )
-    links = "".join(
-        f'        {{ output = "{names[i]}:Out" input = "{names[i+1]}:In" }}\n'
-        for i in range(n - 1)
-    )
+    hp_freq = 30.0 if smart_clean else 10.0
+    lim_in = max(-20.0, min(20.0, round(boost_db - (eq_peak_db if smart_clean else 0.0), 2)))
+    lim_ceil = -0.5 if smart_clean else 0.0
+    has_lim = os.path.exists(LIMITER_SO)
+
+    nodes_list = [
+        f'        {{ type = builtin, name = "hp_L", label = bq_highpass, control = {{ "Freq" = {hp_freq}, "Q" = 0.707 }} }}',
+        f'        {{ type = builtin, name = "hp_R", label = bq_highpass, control = {{ "Freq" = {hp_freq}, "Q" = 0.707 }} }}',
+    ]
+    for i in range(n):
+        gv = float(round(g[i], 2))
+        nodes_list.append(
+            f'        {{ type = builtin, name = "{names[i]}_L", label = {kinds[i]}, '
+            f'control = {{ "Freq" = {float(freqs[i])}, "Q" = {float(q[i])}, "Gain" = {gv} }} }}'
+        )
+        nodes_list.append(
+            f'        {{ type = builtin, name = "{names[i]}_R", label = {kinds[i]}, '
+            f'control = {{ "Freq" = {float(freqs[i])}, "Q" = {float(q[i])}, "Gain" = {gv} }} }}'
+        )
+    if has_lim:
+        nodes_list.append(
+            f'        {{ type = ladspa, name = "limiter", plugin = "{LIMITER_SO}", label = fastLookaheadLimiter, '
+            f'control = {{ "Input gain (dB)" = {lim_in}, "Limit (dB)" = {lim_ceil}, "Release time (s)" = 0.18 }} }}'
+        )
+
+    links_list = [
+        f'        {{ output = "hp_L:Out" input = "{names[0]}_L:In" }}',
+        f'        {{ output = "hp_R:Out" input = "{names[0]}_R:In" }}',
+    ]
+    for i in range(n - 1):
+        links_list.append(f'        {{ output = "{names[i]}_L:Out" input = "{names[i+1]}_L:In" }}')
+        links_list.append(f'        {{ output = "{names[i]}_R:Out" input = "{names[i+1]}_R:In" }}')
+    if has_lim:
+        links_list.append(f'        {{ output = "{names[-1]}_L:Out" input = "limiter:Input 1" }}')
+        links_list.append(f'        {{ output = "{names[-1]}_R:Out" input = "limiter:Input 2" }}')
+        outputs_str = '[ "limiter:Output 1" "limiter:Output 2" ]'
+    else:
+        outputs_str = f'[ "{names[-1]}_L:Out" "{names[-1]}_R:Out" ]'
+
     with open(CONF, "w") as f:
         f.write(
             'context.modules = [\n'
@@ -183,18 +225,20 @@ def save_config(g, band_count=None):
             '      node.description = "System EQ"\n'
             '      media.name       = "System EQ"\n'
             '      filter.graph = {\n'
-            '        nodes = [\n' + nodes + '        ]\n'
-            '        links = [\n' + links + '        ]\n'
+            '        nodes = [\n' + "\n".join(nodes_list) + '\n        ]\n'
+            '        links = [\n' + "\n".join(links_list) + '\n        ]\n'
+            '        inputs  = [ "hp_L:In" "hp_R:In" ]\n'
+            f'        outputs = {outputs_str}\n'
             '      }\n'
-            '      audio.channels = 2\n'
-            '      audio.position = [ FL FR ]\n'
             '      capture.props = {\n'
-            '        node.name   = "sys_eq_input"\n'
-            '        media.class = Audio/Sink\n'
+            '        node.name      = "sys_eq_input"\n'
+            '        media.class    = Audio/Sink\n'
+            '        audio.position = [ FL FR ]\n'
             '      }\n'
             '      playback.props = {\n'
-            '        node.name    = "sys_eq_output"\n'
-            '        node.passive = true\n'
+            '        node.name      = "sys_eq_output"\n'
+            '        node.passive   = true\n'
+            '        audio.position = [ FL FR ]\n'
             '      }\n'
             '    }\n'
             '  }\n'
@@ -463,6 +507,8 @@ class SystemEQ(Gtk.Window):
         self.slot = "A"
         self.slots = {"A": [0.0]*10, "B": [0.0]*10}
         self.scale = 1.0
+        self.smart_clean = True
+        self.boost_db = 0.0
         self.mini_mode = False
         self.auto_profile = False
         self.device_profiles = {}
@@ -487,7 +533,7 @@ class SystemEQ(Gtk.Window):
         self.apply_css()
         self.build_ui()
         self.load_state()
-        self.update_status(apply_batch([0.0]*self.band_count if self.byp else self.effective_gains(), self.band_names))
+        self.update_status(self.push_dsp())
         self.show_all()
         self.update_route_btn()
         GLib.timeout_add_seconds(2, self.poll_device)
@@ -572,6 +618,11 @@ class SystemEQ(Gtk.Window):
         }
         button:disabled {
             opacity: 0.4;
+        }
+        button.toggle-clean:checked {
+            background-color: rgba(34, 197, 94, 0.20);
+            border-color: #22c55e;
+            color: #86efac;
         }
         button.toggle-cyan:checked {
             background-color: rgba(56, 189, 248, 0.22);
@@ -740,6 +791,13 @@ class SystemEQ(Gtk.Window):
         self.spec_btn.connect("toggled", self.on_spec_toggle)
         hdr.pack_end(self.spec_btn, False, False, 0)
 
+        self.clean_btn = Gtk.ToggleButton(label="Smart Clean")
+        self.clean_btn.get_style_context().add_class("toggle-clean")
+        self.clean_btn.set_active(True)
+        self.clean_btn.set_tooltip_text("Anti-distortion: 30Hz rumble filter + auto-headroom + -0.5dB lookahead limiter (C)")
+        self.clean_btn.connect("toggled", self.on_clean_toggle)
+        hdr.pack_end(self.clean_btn, False, False, 0)
+
         self.band_combo = Gtk.ComboBoxText()
         for n in (10, 15, 31):
             self.band_combo.append(str(n), f"{n}-Band")
@@ -806,6 +864,24 @@ class SystemEQ(Gtk.Window):
         self.scale_val_lbl.get_style_context().add_class("pill")
         self.scale_val_lbl.set_width_chars(5)
         self.scale_bar.pack_start(self.scale_val_lbl, False, False, 0)
+
+        bst_lbl = Gtk.Label(label="Clean Boost")
+        bst_lbl.get_style_context().add_class("eq-freq")
+        self.scale_bar.pack_start(bst_lbl, False, False, 4)
+
+        self.boost_slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 12.0, 0.5)
+        self.boost_slider.get_style_context().add_class("eq-horiz")
+        self.boost_slider.set_value(0.0)
+        self.boost_slider.set_draw_value(False)
+        self.boost_slider.set_tooltip_text("Clean loudness boost via stereo lookahead limiter (double-click to reset)")
+        self.boost_slider.connect("value-changed", self.on_boost_change)
+        self.boost_slider.connect("button-press-event", self.on_boost_dbl)
+        self.scale_bar.pack_start(self.boost_slider, True, True, 0)
+
+        self.boost_val_lbl = Gtk.Label(label="+0.0 dB")
+        self.boost_val_lbl.get_style_context().add_class("pill")
+        self.boost_val_lbl.set_width_chars(7)
+        self.scale_bar.pack_start(self.boost_val_lbl, False, False, 0)
 
         undo_btn = Gtk.Button(label="↶")
         undo_btn.get_style_context().add_class("btn-icon")
@@ -928,7 +1004,7 @@ class SystemEQ(Gtk.Window):
         if not self.mini_mode:
             self.resize(self.target_width(), 560)
         self.set_all(new_cur, persist=False, record_undo=False)
-        save_config(self.effective_gains(), new_n)
+        save_config(self.effective_gains(), new_n, self.smart_clean, self.boost_db, self.curve_peak_db(self.effective_gains()))
         self.save_state()
 
         ctx = self.status_lbl.get_style_context()
@@ -944,7 +1020,7 @@ class SystemEQ(Gtk.Window):
             time.sleep(1.8)
             cache["id"] = None
             route_audio_to_eq()
-            ok = apply_batch([0.0]*len(names_snap) if byp_snap else eff_snap, names_snap)
+            ok = apply_batch([0.0]*len(names_snap) if byp_snap else eff_snap, names_snap, self.smart_clean, self.boost_db, self.curve_peak_db(eff_snap))
             GLib.idle_add(self.on_pw_reloaded, ok)
 
         threading.Thread(target=reload_pw, daemon=True).start()
@@ -992,6 +1068,35 @@ class SystemEQ(Gtk.Window):
 
     def effective_gains(self):
         return [max(-12.0, min(12.0, round(g * self.scale, 1))) for g in self.current_gains()]
+
+    def curve_peak_db(self, eff):
+        eval_f = [10 ** (1.3 + 3.0 * i / 79.0) for i in range(80)]
+        resp = compute_curve(eff, self.freqs, self.q, self.kinds, eval_f)
+        return max(0.0, max(resp))
+
+    def push_dsp(self, eff=None):
+        if self.byp:
+            return apply_batch([0.0]*self.band_count, self.band_names, smart_clean=False, boost_db=0.0, eq_peak_db=0.0)
+        g = eff if eff is not None else self.effective_gains()
+        return apply_batch(g, self.band_names, smart_clean=self.smart_clean, boost_db=self.boost_db, eq_peak_db=self.curve_peak_db(g))
+
+    def on_clean_toggle(self, btn):
+        self.smart_clean = btn.get_active()
+        eff = self.effective_gains()
+        self.update_peak_label(eff)
+        self.update_status(self.push_dsp(eff))
+        self.save_state()
+
+    def on_boost_change(self, s):
+        self.boost_db = round(s.get_value(), 1)
+        self.boost_val_lbl.set_text(f"+{self.boost_db:.1f} dB")
+        self.update_peak_label(self.effective_gains())
+        self.schedule_flush()
+
+    def on_boost_dbl(self, s, ev):
+        if ev.type == Gdk.EventType._2BUTTON_PRESS and ev.button == 1:
+            s.set_value(0.0); return True
+        return False
 
     def push_undo(self):
         snap = self.current_gains()
@@ -1057,8 +1162,11 @@ class SystemEQ(Gtk.Window):
     def update_peak_label(self, eff):
         peak = max(eff)
         ctx = self.peak_lbl.get_style_context()
-        ctx.remove_class("peak-ok"); ctx.remove_class("peak-warn")
-        if peak > 0.1 and not self.byp:
+        ctx.remove_class("peak-ok"); ctx.remove_class("peak-warn"); ctx.remove_class("status-ok")
+        if self.smart_clean and not self.byp and os.path.exists(LIMITER_SO):
+            self.peak_lbl.set_text(f"Clean Limit · +{self.boost_db:.1f}dB")
+            ctx.add_class("status-ok")
+        elif peak > 0.1 and not self.byp:
             self.peak_lbl.set_text(f"Peak +{peak:.1f} dB")
             ctx.add_class("peak-warn")
         else:
@@ -1072,7 +1180,7 @@ class SystemEQ(Gtk.Window):
         if self.auto_profile:
             self.device_profiles[self.current_dev] = gains
         if not self.byp:
-            self.update_status(apply_batch(self.effective_gains(), self.band_names))
+            self.update_status(self.push_dsp())
         self.save_state()
         return False
 
@@ -1127,9 +1235,9 @@ class SystemEQ(Gtk.Window):
         self.update_peak_label(eff)
         self.canvas.queue_draw()
         if not self.byp:
-            self.update_status(apply_batch(eff, self.band_names))
+            self.update_status(self.push_dsp(eff))
         if persist:
-            save_config(eff, self.band_count)
+            save_config(eff, self.band_count, self.smart_clean, self.boost_db, self.curve_peak_db(eff))
             self.save_state()
 
     def on_preset_selected(self, combo):
@@ -1203,7 +1311,7 @@ class SystemEQ(Gtk.Window):
         btn.set_label("Bypass ON" if self.byp else "Bypass")
         self.update_peak_label(self.effective_gains())
         self.canvas.queue_draw()
-        self.update_status(apply_batch([0.0]*self.band_count if self.byp else self.effective_gains(), self.band_names))
+        self.update_status(self.push_dsp())
         self.save_state()
 
     def on_ab_toggle(self, _):
@@ -1252,6 +1360,7 @@ class SystemEQ(Gtk.Window):
         if not ctrl and key in ("a", "A"): self.on_ab_toggle(None); return True
         if not ctrl and key in ("m", "M"): self.mini_btn.set_active(not self.mini_mode); return True
         if not ctrl and key in ("s", "S"): self.spec_btn.set_active(not self.fft_enabled); return True
+        if not ctrl and key in ("c", "C"): self.clean_btn.set_active(not self.smart_clean); return True
         return False
 
     def nearest_node(self, x, y):
@@ -1495,7 +1604,7 @@ class SystemEQ(Gtk.Window):
         with open(STATE_FILE, "w") as f:
             json.dump({
                 "band_count": self.band_count, "slot": self.slot, "slots": self.slots,
-                "byp": self.byp, "scale": self.scale, "auto_profile": self.auto_profile,
+                "byp": self.byp, "scale": self.scale, "smart_clean": self.smart_clean, "boost_db": self.boost_db, "auto_profile": self.auto_profile,
                 "device_profiles": self.device_profiles,
             }, f)
 
@@ -1503,7 +1612,8 @@ class SystemEQ(Gtk.Window):
         conf_n = 10
         if os.path.exists(CONF):
             try:
-                v = re.findall(r'"Gain" = (-?[\d.]+)', open(CONF).read())
+                txt = open(CONF).read()
+                v = re.findall(r'name = "eq\d+_L"', txt) or re.findall(r'"Gain" = (-?[\d.]+)', txt)
                 if len(v) in BAND_MODES: conf_n = len(v)
             except Exception: pass
 
@@ -1524,6 +1634,15 @@ class SystemEQ(Gtk.Window):
                 self.slots = data.get("slots", {"A": [0.0]*n, "B": [0.0]*n})
                 self.byp = bool(data.get("byp", False))
                 self.scale = float(data.get("scale", 1.0))
+                self.smart_clean = bool(data.get("smart_clean", True))
+                self.boost_db = float(data.get("boost_db", 0.0))
+                self.clean_btn.handler_block_by_func(self.on_clean_toggle)
+                self.clean_btn.set_active(self.smart_clean)
+                self.clean_btn.handler_unblock_by_func(self.on_clean_toggle)
+                self.boost_slider.handler_block_by_func(self.on_boost_change)
+                self.boost_slider.set_value(self.boost_db)
+                self.boost_val_lbl.set_text(f"+{self.boost_db:.1f} dB")
+                self.boost_slider.handler_unblock_by_func(self.on_boost_change)
                 self.auto_profile = bool(data.get("auto_profile", False))
                 self.device_profiles = data.get("device_profiles", {})
 
@@ -1554,7 +1673,7 @@ class SystemEQ(Gtk.Window):
         gains = self.current_gains()
         self.slots[self.slot] = gains
         if self.auto_profile: self.device_profiles[self.current_dev] = gains
-        save_config(self.effective_gains(), self.band_count)
+        save_config(self.effective_gains(), self.band_count, self.smart_clean, self.boost_db, self.curve_peak_db(self.effective_gains()))
         self.save_state()
         Gtk.main_quit()
 
