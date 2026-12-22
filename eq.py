@@ -143,6 +143,22 @@ def route_audio_to_eq():
     except Exception:
         return False
 
+def route_audio_to_sink(target_sink):
+    if not target_sink or target_sink == "default" or "sys_eq" in target_sink:
+        return False
+    try:
+        subprocess.run(["pactl", "set-default-sink", target_sink], capture_output=True, timeout=2)
+        out = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=2).stdout
+        for block in out.split("Sink Input #")[1:]:
+            if "sys_eq" in block or "System EQ" in block:
+                continue
+            sid = block.split("\n", 1)[0].strip()
+            if sid.isdigit():
+                subprocess.run(["pactl", "move-sink-input", sid, target_sink], capture_output=True, timeout=2)
+        return not is_routed_to_eq()
+    except Exception:
+        return False
+
 def detect_output_device():
     try:
         out = subprocess.run(["pactl", "list", "sinks", "short"], capture_output=True, text=True, timeout=2).stdout
@@ -522,6 +538,7 @@ class SystemEQ(Gtk.Window):
         self.set_band_spec(10)
 
         self.byp = False
+        self.eq_enabled = True
         self.slot = "A"
         self.slots = {"A": [0.0]*10, "B": [0.0]*10}
         self.scale = 1.0
@@ -783,6 +800,13 @@ class SystemEQ(Gtk.Window):
         self.byp_btn.set_tooltip_text("Toggle EQ Bypass (B)")
         self.byp_btn.connect("toggled", self.on_bypass)
         hdr.pack_end(self.byp_btn, False, False, 0)
+
+        self.power_btn = Gtk.ToggleButton(label="On")
+        self.power_btn.get_style_context().add_class("toggle-clean")
+        self.power_btn.set_active(True)
+        self.power_btn.set_tooltip_text("Stop/Start System EQ routing (restore direct speaker volume controls)")
+        self.power_btn.connect("toggled", self.on_power_toggle)
+        hdr.pack_end(self.power_btn, False, False, 0)
 
         self.ab_btn = Gtk.Button(label="Slot: A")
         self.ab_btn.set_tooltip_text("Left-click: switch A/B (A) | Right-click: clone A → B")
@@ -1083,9 +1107,30 @@ class SystemEQ(Gtk.Window):
         return True
 
     def update_route_btn(self):
+        if not self.eq_enabled:
+            self.route_btn.set_visible(False)
+            return
         self.route_btn.set_visible(not is_routed_to_eq())
 
+    def on_power_toggle(self, btn):
+        self.eq_enabled = btn.get_active()
+        if self.eq_enabled:
+            btn.set_label("On")
+            route_audio_to_eq()
+            self.update_status(self.push_dsp())
+        else:
+            btn.set_label("Off")
+            dev = detect_output_device()
+            route_audio_to_sink(dev)
+            ctx = self.status_lbl.get_style_context()
+            ctx.remove_class("status-ok"); ctx.remove_class("status-err"); ctx.remove_class("status-busy")
+            self.status_lbl.set_text("● Direct audio")
+        self.update_route_btn()
+
     def on_route_audio(self, _):
+        if not self.eq_enabled:
+            self.power_btn.set_active(True)
+            return
         route_audio_to_eq()
         self.update_route_btn()
 
